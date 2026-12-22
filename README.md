@@ -9,6 +9,8 @@ This project is a MIME Whitelist Filter for the OpenSMTPD Mail Transfer Agent. I
 ## Core Features
 
 * **Strict Whitelist Control:** Blocks all attachments whose MIME type is not explicitly allowed.
+* **Container Inspection:** Looks into nested multiparts, attached messages, opaque-signed S/MIME, ZIP, gzip and tar. Encrypted mail cannot be inspected and passes if its type is allowed.
+* **Fail Closed:** Rejects mail that cannot be decoded or that clients could interpret differently, e.g. conflicting headers, `message/partial` or an archive whose content does not match its name.
 * **YAML Configuration:** Enables simple, commented management of the whitelist (`allowed_mime_types`) and logging settings.
 * **Configurable Logging:** Supports adjustable logging levels (`debug`, `info`, `warn`) via Syslog. Debug logs do not include message lines, header values, attachment names, or panic values.
 

@@ -144,3 +144,39 @@ func TestTruncatedMessageRejectedOnCommit(t *testing.T) {
 		t.Fatalf("truncated message not rejected, got %q", last)
 	}
 }
+
+// smtpd removes a leading dot from every line, escaped or not. The buffered
+// copy must match, or a header could be hidden from the check behind a dot.
+func TestLeadingDotRemovedLikeSmtpd(t *testing.T) {
+	var buf bytes.Buffer
+	h := newTestHandler(&buf)
+
+	for _, l := range []string{".Content-Type: text/html", "..", "...", "a.b", "."} {
+		h.HandleDataLine("s1", "tok", l)
+	}
+
+	s := h.SessionManager.GetOrCreate("s1")
+	if got, want := s.Data.String(), "Content-Type: text/html\n.\n..\na.b\n"; got != want {
+		t.Errorf("buffered %q, want %q", got, want)
+	}
+	if want := "filter-dataline|s1|tok|.Content-Type: text/html\n"; !strings.HasPrefix(buf.String(), want) {
+		t.Errorf("line not echoed unchanged: %q", buf.String())
+	}
+}
+
+// smtpd waits for a result, so a failing check must still produce one.
+func TestPanicInCheckRejectsMail(t *testing.T) {
+	var buf bytes.Buffer
+	h := newTestHandler(&buf)
+	h.CheckFunc = func(string, map[string]bool, int) string { panic("private detail") }
+
+	h.HandleDataLine("s1", "tok", "Subject: test")
+	h.HandleCommit("s1", "tok")
+
+	if want := "filter-result|s1|tok|reject|550 "; !strings.Contains(buf.String(), want) {
+		t.Errorf("no rejection sent: %q", buf.String())
+	}
+	if strings.Contains(buf.String(), "private detail") {
+		t.Error("panic value sent to smtpd")
+	}
+}

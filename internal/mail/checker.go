@@ -1,10 +1,7 @@
 package mail
 
 import (
-	"archive/tar"
-	"archive/zip"
 	"bytes"
-	"compress/gzip"
 	"encoding/base64"
 	"io"
 	"mime"
@@ -12,7 +9,9 @@ import (
 	"mime/quotedprintable"
 	"net/http"
 	"net/mail"
+	"net/textproto"
 	"path"
+	"regexp"
 	"strings"
 
 	"github.com/marco-schm/opensmtpd-filter-mimetype/internal/logging"
@@ -22,14 +21,6 @@ import (
 // attached rfc822 messages. Anything nested deeper is rejected rather than
 // skipped, so the limit cannot be used to smuggle attachments past the filter.
 const maxMultipartDepth = 5
-
-// Limits for ZIP inspection. Nested archives are decompressed in memory, so
-// both their size and the nesting depth are bounded (zip bombs).
-const (
-	maxArchiveDepth       = 3
-	maxArchiveEntries     = 10000
-	maxNestedArchiveBytes = 50 << 20
-)
 
 // DefaultBlockedExtensions lists file extensions that are rejected regardless
 // of the sniffed content type: executables, scripts (which sniff as
@@ -42,7 +33,10 @@ var DefaultBlockedExtensions = []string{
 	"application", "appref-ms", "gadget", "chm", "hlp", "xll", "xla", "xlam", "docm", "dotm",
 	"xlsm", "xltm", "pptm", "potm", "ppam", "ppsm", "sldm", "one", "onepkg", "ade", "adp",
 	"mde", "accde", "settingcontent-ms", "library-ms", "search-ms", "apk", "dmg", "pkg",
-	"htm", "html", "xhtml", "shtml", "mht", "mhtml",
+	"htm", "html", "xhtml", "xht", "shtml", "mht", "mhtml", "svg", "svgz",
+	"rdp", "iqy", "slk", "jnlp", "website", "diagcab", "diagcfg", "diagpkg", "theme", "themepack",
+	"msh", "msh1", "msh2", "mshxml", "ppa", "wll", "pyw", "pyz", "pyzw",
+	"command", "terminal", "scpt", "workflow", "desktop",
 }
 
 var blockedExt = toSet(DefaultBlockedExtensions)
@@ -91,7 +85,12 @@ func (w *whitespaceStripper) Read(p []byte) (int, error) {
 	}
 }
 
-type headerGetter func(string) string
+// readRest consumes the remainder of a body. An error means the content could
+// not be decoded completely.
+func readRest(body io.Reader) error {
+	_, err := io.Copy(io.Discard, body)
+	return err
+}
 
 // CheckMail returns an empty string if the mail is acceptable, otherwise the
 // reason for rejection. Anything the parser cannot interpret unambiguously is
@@ -108,39 +107,56 @@ func CheckMail(rawMail string, allowed map[string]bool, headerInspectSize int) s
 		return "Malformed mail headers"
 	}
 
-	return checkEntity(msg.Header.Get, msg.Body, allowed, headerInspectSize, 0)
+	budget := &archiveBudget{entries: maxArchiveEntries, bytes: maxTotalArchiveBytes}
+	return checkEntity(textproto.MIMEHeader(msg.Header), msg.Body, allowed, headerInspectSize, 0, budget)
 }
 
 // checkEntity inspects a single MIME entity and recurses into nested
 // multipart containers and attached rfc822 messages.
-func checkEntity(get headerGetter, body io.Reader, allowed map[string]bool, headerInspectSize, depth int) string {
+func checkEntity(header textproto.MIMEHeader, body io.Reader, allowed map[string]bool, headerInspectSize, depth int, budget *archiveBudget) string {
+	if reason := checkHeaders(header); reason != "" {
+		return reason
+	}
+
 	mediaType := "text/plain"
 	var params map[string]string
-	if ct := strings.TrimSpace(get("Content-Type")); ct != "" {
-		mt, p, err := mime.ParseMediaType(ct)
-		if err != nil || mt == "" {
+	var names []string
+	ct := strings.TrimSpace(header.Get("Content-Type"))
+	if ct != "" {
+		var ok bool
+		if mediaType, params, names, ok = parseMedia(ct); !ok {
 			logging.Debug("Unparsable Content-Type header")
 			return "Malformed Content-Type header"
 		}
-		mediaType, params = mt, p
 	}
 
-	decoded, reason := decodeTransfer(get("Content-Transfer-Encoding"), body)
+	if cd := strings.TrimSpace(header.Get("Content-Disposition")); cd != "" {
+		_, _, cdNames, ok := parseMedia(cd)
+		if !ok {
+			logging.Debug("Unparsable Content-Disposition header")
+			return "Malformed Content-Disposition header"
+		}
+		names = append(names, cdNames...)
+	}
+	for _, name := range names {
+		if ext := blockedExtension(name); ext != "" {
+			return "Forbidden file extension ." + CleanString(ext)
+		}
+	}
+
+	decoded, reason := decodeTransfer(header.Get("Content-Transfer-Encoding"), body)
 	if reason != "" {
 		return reason
 	}
 
 	switch {
-	case mediaType == "message/rfc822":
-		if depth >= maxMultipartDepth {
-			return "Multipart nesting too deep"
-		}
-		inner, err := mail.ReadMessage(decoded)
-		if err != nil {
-			logging.Debug("Failed to parse attached message")
-			return "Malformed attached message"
-		}
-		return checkEntity(inner.Header.Get, inner.Body, allowed, headerInspectSize, depth+1)
+	case messageTypes[mediaType] || (hasExtension(names, "eml") && !strings.HasPrefix(mediaType, "multipart/")):
+		return checkMessage(decoded, allowed, headerInspectSize, depth+1, budget)
+
+	case strings.HasPrefix(mediaType, "message/") && !reportTypes[mediaType]:
+		// message/partial is reassembled and message/external-body fetched by
+		// the client, so the real content never passes this filter.
+		return "Forbidden message type"
 
 	case strings.HasPrefix(mediaType, "multipart/"):
 		if depth >= maxMultipartDepth {
@@ -150,28 +166,63 @@ func checkEntity(get headerGetter, body io.Reader, allowed map[string]bool, head
 		if boundary == "" {
 			return "Malformed multipart message: missing boundary"
 		}
+		if extendedBoundary.MatchString(ct) {
+			return "Malformed multipart message: ambiguous boundary"
+		}
 		mr := multipart.NewReader(decoded, boundary)
 		for {
-			// NextPart transparently decodes quoted-printable parts and
-			// hides their Content-Transfer-Encoding header.
-			part, err := mr.NextPart()
+			// NextRawPart, unlike NextPart, leaves quoted-printable parts and
+			// their Content-Transfer-Encoding headers untouched, so
+			// checkHeaders sees all of them.
+			part, err := mr.NextRawPart()
 			if err == io.EOF {
 				return ""
 			}
 			if err != nil {
-				// Never retry (NextPart can return the same error forever)
+				// Never retry (NextRawPart can return the same error forever)
 				// and never skip: the rest of the message is uninspected.
 				logging.Debug("Multipart parse error")
 				return "Malformed multipart message"
 			}
-			if reason := checkEntity(part.Header.Get, part, allowed, headerInspectSize, depth+1); reason != "" {
+			if reason := checkEntity(part.Header, part, allowed, headerInspectSize, depth+1, budget); reason != "" {
 				return reason
 			}
 		}
 
 	default:
-		return checkLeaf(get, params, decoded, allowed, headerInspectSize)
+		return checkLeaf(mediaType, names, decoded, allowed, headerInspectSize, depth, budget)
 	}
+}
+
+// messageTypes are complete messages that clients open like a mail.
+var messageTypes = map[string]bool{
+	"message/rfc822": true,
+	"message/global": true,
+	"message/news":   true,
+}
+
+// reportTypes are machine-readable reports, which consist of header-like text.
+var reportTypes = map[string]bool{
+	"message/delivery-status":                 true,
+	"message/disposition-notification":        true,
+	"message/feedback-report":                 true,
+	"message/tracking-status":                 true,
+	"message/global-headers":                  true,
+	"message/global-delivery-status":          true,
+	"message/global-disposition-notification": true,
+}
+
+// checkMessage inspects a message contained in another one.
+func checkMessage(r io.Reader, allowed map[string]bool, headerInspectSize, depth int, budget *archiveBudget) string {
+	if depth > maxMultipartDepth {
+		return "Multipart nesting too deep"
+	}
+	inner, err := mail.ReadMessage(r)
+	if err != nil {
+		logging.Debug("Failed to parse attached message")
+		return "Malformed attached message"
+	}
+	return checkEntity(textproto.MIMEHeader(inner.Header), inner.Body, allowed, headerInspectSize, depth, budget)
 }
 
 func decodeTransfer(cte string, r io.Reader) (io.Reader, string) {
@@ -187,71 +238,63 @@ func decodeTransfer(cte string, r io.Reader) (io.Reader, string) {
 	}
 }
 
-func checkLeaf(get headerGetter, ctParams map[string]string, body io.Reader, allowed map[string]bool, headerInspectSize int) string {
-	filename, reason := attachmentName(get, ctParams)
-	if reason != "" {
-		return reason
-	}
-	if ext := blockedExtension(filename); ext != "" {
-		return "Forbidden file extension ." + CleanString(ext)
-	}
+// inlineFile matches files encoded in the text itself (uuencode, yEnc). Some
+// clients show them as attachments.
+var inlineFile = regexp.MustCompile(`(?:^|[\r\n])(?:begin(?:-base64)? [01]?[0-7]{3} [^\r\n]|=ybegin [^\r\n]*name=)`)
 
-	head := make([]byte, headerInspectSize)
-	n, _ := io.ReadFull(body, head)
-	head = head[:n]
+// checkLeaf inspects a single non-container part. names holds every file name
+// the headers offer, since clients differ in which one they use.
+func checkLeaf(mediaType string, names []string, body io.Reader, allowed map[string]bool, headerInspectSize, depth int, budget *archiveBudget) string {
+	// io.ReadAll, unlike io.ReadFull, reports a decoding error separately from
+	// a body that is merely shorter than headerInspectSize. Clients skip
+	// invalid characters and would show content the filter never saw.
+	head, err := io.ReadAll(io.LimitReader(body, int64(headerInspectSize)))
+	if err != nil {
+		return "Undecodable content"
+	}
 	realMime := sniff(head)
 
 	// S/MIME (PKCS #7) is DER encoded and sniffs as octet-stream. Accept it
 	// only if the content really is a PKCS #7 structure.
-	if realMime == "application/octet-stream" && isPKCS7(head) && allowedAny(allowed, pkcs7Types...) {
-		return ""
-	}
-
+	isSMIME := realMime == "application/octet-stream" && isPKCS7(head) && allowedAny(allowed, pkcs7Types...)
 	// Inline text bodies (plain/html alternatives) are always acceptable.
-	if filename == "" && strings.HasPrefix(realMime, "text/") {
-		return ""
-	}
-	if !allowed[realMime] {
+	isInlineText := len(names) == 0 && strings.HasPrefix(realMime, "text/")
+	if !isSMIME && !isInlineText && !allowed[realMime] {
 		return "Forbidden MIME type: " + CleanString(realMime)
 	}
-	if realMime == "application/zip" {
-		data, err := io.ReadAll(io.MultiReader(bytes.NewReader(head), body))
-		if err != nil {
-			return "Unreadable attachment"
-		}
-		if reason := checkZip(data, 0); reason != "" {
-			return reason
-		}
+	format := archiveFormat(head)
+	if disguisedArchive(names, mediaType, format) {
+		return "Archive content does not match its name"
 	}
-	if realMime == "application/x-gzip" {
-		data, err := io.ReadAll(io.MultiReader(bytes.NewReader(head), body))
-		if err != nil {
-			return "Unreadable attachment"
-		}
-		if reason := checkGzip(data, filename); reason != "" {
-			return reason
-		}
-	}
-	return ""
-}
 
-var pkcs7Types = []string{
-	"application/pkcs7-mime", "application/pkcs7-signature",
-	"application/x-pkcs7-mime", "application/x-pkcs7-signature",
-}
-
-// oidPKCS7 is the DER encoding of OID 1.2.840.113549.1.7 (PKCS #7 content).
-var oidPKCS7 = []byte{0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07}
-
-func isPKCS7(head []byte) bool {
-	if len(head) < 16 || head[0] != 0x30 {
-		return false
+	isArchive := realMime == "application/zip" || realMime == "application/x-gzip"
+	if !isSMIME && !isInlineText && !isArchive {
+		if readRest(body) != nil {
+			return "Undecodable content"
+		}
+		return ""
 	}
-	end := len(head)
-	if end > 32 {
-		end = 32
+	data, err := io.ReadAll(io.MultiReader(bytes.NewReader(head), body))
+	if err != nil {
+		return "Undecodable content"
 	}
-	return bytes.Contains(head[:end], oidPKCS7)
+	switch {
+	case isArchive:
+		return checkArchive(format, data, names, 0, budget)
+	case isInlineText:
+		if inlineFile.Match(data) {
+			return "File encoded in message text"
+		}
+		return ""
+	}
+	content, ok := signedContent(data)
+	if !ok {
+		return "Malformed S/MIME content"
+	}
+	if content == nil {
+		return ""
+	}
+	return checkMessage(bytes.NewReader(content), allowed, headerInspectSize, depth+1, budget)
 }
 
 func allowedAny(allowed map[string]bool, types ...string) bool {
@@ -263,94 +306,28 @@ func allowedAny(allowed map[string]bool, types ...string) bool {
 	return false
 }
 
-// checkGzip inspects a gzip attachment (e.g. DMARC or TLS-RPT reports): the
-// names of the compressed file, tar entries and nested ZIP archives are
-// checked, and executables are rejected.
-func checkGzip(data []byte, filename string) string {
-	zr, err := gzip.NewReader(bytes.NewReader(data))
-	if err != nil {
-		return "Unreadable gzip archive"
-	}
-	defer zr.Close()
-	zr.Multistream(false)
-
-	lower := strings.ToLower(strings.TrimSpace(filename))
-	innerNames := []string{zr.Name, strings.TrimSuffix(lower, ".gz")}
-	for _, n := range innerNames {
-		if ext := blockedExtension(n); ext != "" {
-			return "Forbidden file in archive"
-		}
-	}
-
-	inner, err := io.ReadAll(io.LimitReader(zr, maxNestedArchiveBytes+1))
-	if err != nil {
-		return "Unreadable gzip archive"
-	}
-	if len(inner) > maxNestedArchiveBytes {
-		return "Compressed content too large to inspect"
-	}
-
-	switch {
-	case len(inner) > 262 && string(inner[257:262]) == "ustar":
-		tr := tar.NewReader(bytes.NewReader(inner))
-		for i := 0; ; i++ {
-			h, err := tr.Next()
-			if err == io.EOF {
-				return ""
-			}
-			if err != nil {
-				return "Unreadable tar archive"
-			}
-			if i >= maxArchiveEntries {
-				return "Archive has too many entries"
-			}
-			if ext := blockedExtension(h.Name); ext != "" {
-				return "Forbidden file in archive"
-			}
-			if strings.HasSuffix(strings.ToLower(h.Name), ".zip") {
-				return "Nested archive in tar"
-			}
-		}
-	case sniff(inner) == "application/zip":
-		return checkZip(inner, 1)
-	case bytes.HasPrefix(inner, []byte("MZ")) || bytes.HasPrefix(inner, []byte("\x7fELF")):
-		return "Executable in gzip archive"
-	}
-	return ""
+// extension returns the lower-case extension of filename without the dot. It
+// ignores what Windows drops when saving: trailing dots, spaces and the colon
+// of an NTFS stream.
+func extension(filename string) string {
+	name := strings.ToLower(filename)
+	name = name[strings.LastIndexAny(name, `/\`)+1:]
+	name = strings.TrimRight(strings.TrimSpace(name), ".: \t")
+	return strings.TrimSpace(strings.TrimPrefix(path.Ext(name), "."))
 }
 
-// attachmentName returns the decoded file name from Content-Disposition or,
-// as clients do, from the Content-Type name parameter. A Content-Disposition
-// header that cannot be parsed is rejected: clients may still extract a
-// name from it that the filter would otherwise never see.
-func attachmentName(get headerGetter, ctParams map[string]string) (string, string) {
-	name := ""
-	if cd := strings.TrimSpace(get("Content-Disposition")); cd != "" {
-		_, p, err := mime.ParseMediaType(cd)
-		if err != nil {
-			logging.Debug("Unparsable Content-Disposition header")
-			return "", "Malformed Content-Disposition header"
+func hasExtension(names []string, ext string) bool {
+	for _, n := range names {
+		if extension(n) == ext {
+			return true
 		}
-		name = p["filename"]
 	}
-	if name == "" {
-		name = ctParams["name"]
-	}
-	if decoded, err := new(mime.WordDecoder).DecodeHeader(name); err == nil {
-		name = decoded
-	}
-	return name, ""
+	return false
 }
 
 // blockedExtension returns the blocked extension of filename, or "".
 func blockedExtension(filename string) string {
-	name := strings.ToLower(strings.TrimRight(strings.TrimSpace(filename), ". "))
-	if name == "" {
-		return ""
-	}
-	name = name[strings.LastIndexAny(name, `/\`)+1:]
-	ext := strings.TrimPrefix(path.Ext(name), ".")
-	if blockedExt[ext] {
+	if ext := extension(filename); blockedExt[ext] {
 		return ext
 	}
 	return ""
@@ -362,49 +339,4 @@ func sniff(head []byte) string {
 		return mt
 	}
 	return strings.ToLower(detected)
-}
-
-// checkZip inspects the entry names of a ZIP archive (including Office Open
-// XML documents) and recurses into nested ZIP archives.
-func checkZip(data []byte, depth int) string {
-	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
-	if err != nil {
-		return "Unreadable ZIP archive"
-	}
-	if len(zr.File) > maxArchiveEntries {
-		return "Archive has too many entries"
-	}
-	for _, f := range zr.File {
-		if ext := blockedExtension(f.Name); ext != "" {
-			return "Forbidden file in archive"
-		}
-		base := strings.ToLower(path.Base(strings.ReplaceAll(f.Name, `\`, "/")))
-		if base == "vbaproject.bin" || base == "vbadata.xml" {
-			return "Office document with macros"
-		}
-		if strings.HasSuffix(base, ".zip") {
-			if depth+1 >= maxArchiveDepth {
-				return "Archive nesting too deep"
-			}
-			if f.Flags&0x1 != 0 {
-				return "Encrypted nested archive"
-			}
-			rc, err := f.Open()
-			if err != nil {
-				return "Unreadable nested archive"
-			}
-			inner, err := io.ReadAll(io.LimitReader(rc, maxNestedArchiveBytes+1))
-			rc.Close()
-			if err != nil {
-				return "Unreadable nested archive"
-			}
-			if len(inner) > maxNestedArchiveBytes {
-				return "Nested archive too large to inspect"
-			}
-			if reason := checkZip(inner, depth+1); reason != "" {
-				return reason
-			}
-		}
-	}
-	return ""
 }

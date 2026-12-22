@@ -204,7 +204,7 @@ func TestTarGzWithScriptRejected(t *testing.T) {
 
 // S/MIME signatures are DER (PKCS #7) and must pass when allowed.
 func TestSMIMESignatureAllowed(t *testing.T) {
-	sig := append([]byte{0x30, 0x82, 0x05, 0x10, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02, 0xa0}, bytes.Repeat([]byte{0x01}, 64)...)
+	sig := signedData(ber, nil)
 	raw := "From: a@example.com\n" +
 		"Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; micalg=sha-256; boundary=\"S\"\n\n" +
 		"--S\nContent-Type: text/plain\n\nsigned text\n" +

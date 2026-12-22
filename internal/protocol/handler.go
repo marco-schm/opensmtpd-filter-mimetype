@@ -34,12 +34,10 @@ func (p *ProtocolHandler) HandleDataLine(sid, token, line string) {
 	s := p.SessionManager.GetOrCreate(sid)
 	// Buffer the unescaped form for analysis (the terminating dot is not
 	// part of the message), but echo the line back unchanged so the
-	// dot-escaping of the filter protocol is preserved.
+	// dot-escaping of the filter protocol is preserved. Like smtpd, remove
+	// one leading dot even if the client did not escape the line.
 	if line != "." {
-		stored := line
-		if strings.HasPrefix(line, "..") {
-			stored = line[1:]
-		}
+		stored := strings.TrimPrefix(line, ".")
 		if p.MaxInspectBytes > 0 && s.Data.Len()+len(stored)+1 > p.MaxInspectBytes {
 			s.Truncated = true
 		} else {
@@ -59,7 +57,7 @@ func (p *ProtocolHandler) HandleCommit(sid, token string) {
 		logging.Warn("[%s] Message exceeds max_inspect_bytes (%d), rejected.", sid, p.MaxInspectBytes)
 		reason = "Message too large for inspection"
 	} else {
-		reason = p.CheckFunc(s.Data.String(), p.AllowedMime, p.HeaderSize)
+		reason = p.check(s.Data.String())
 	}
 	if reason == "" {
 		p.produceOutput("filter-result", sid, token, "proceed")
@@ -68,6 +66,19 @@ func (p *ProtocolHandler) HandleCommit(sid, token string) {
 	}
 
 	p.SessionManager.Delete(sid)
+}
+
+// check runs CheckFunc and rejects the mail if it panics. Without a result
+// smtpd would wait forever. The panic value may contain mail content and is
+// therefore not logged.
+func (p *ProtocolHandler) check(rawMail string) (reason string) {
+	defer func() {
+		if recover() != nil {
+			logging.Warn("Unexpected failure while checking a message, rejected.")
+			reason = "Message could not be inspected"
+		}
+	}()
+	return p.CheckFunc(rawMail, p.AllowedMime, p.HeaderSize)
 }
 
 // HandleTxReset drops any buffered message data when a transaction ends
