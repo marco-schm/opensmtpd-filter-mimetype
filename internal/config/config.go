@@ -7,6 +7,10 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// defaultMaxInspectBytes applies if the option is missing. An explicit 0 still
+// means unlimited.
+const defaultMaxInspectBytes = 50 << 20
+
 type AppConfig struct {
 	LogTag            string   `yaml:"log_tag"`
 	LogLevel          string   `yaml:"log_level"`
@@ -19,7 +23,7 @@ type AppConfig struct {
 }
 
 func LoadConfig(path string) (AppConfig, map[string]bool, int, error) {
-	var cfg AppConfig
+	cfg := AppConfig{MaxInspectBytes: defaultMaxInspectBytes}
 	f, err := os.Open(path)
 	if err != nil {
 		return cfg, nil, 0, err
